@@ -62,6 +62,24 @@ def tramo(d, t):
     return d.disco.leer("tramos", puente.tramo_de(t)) or {}
 
 
+print("\n== la vereda (167) ==")
+d = nuevo()
+T = a_las(13, 0, 5)
+# Uno camina por la vereda, cruza frente a la puerta y sigue: pasó, no entró.
+d.aviso(aviso("v1", T, ["vereda"]), T)
+d.aviso(aviso("v1", T + 3, ["puerta"]), T + 3)
+d.aviso(aviso("v1", T + 6, [], tipo="end"), T + 6)
+# Otro viene por la vereda, entra por la puerta y va a la caja: pasó y entró.
+d.aviso(aviso("v2", T + 10, ["vereda"]), T + 10)
+d.aviso(aviso("v2", T + 13, ["puerta"]), T + 13)
+d.aviso(aviso("v2", T + 18, ["caja"]), T + 18)
+# Uno de adentro que se acerca al vidrio no entra de nuevo.
+d.aviso(aviso("v3", T + 20, ["caja"]), T + 20)
+d.aviso(aviso("v3", T + 40, ["vereda"]), T + 40)
+tr = tramo(d, T)
+ok(tr.get("pasaron") == 3 and tr.get("entraron") == 1,
+   "la vereda cuenta a los que pasan frente al local, y el que viene por la vereda y entra, entró")
+
 print("\n== las horas ==")
 T0 = a_las(13, 7, 20)
 ok(puente.tramo_de(T0) == "2026-11-13T16:00:00+00:00" and puente.tramo_de(a_las(13, 15)) == "2026-11-13T16:15:00+00:00"

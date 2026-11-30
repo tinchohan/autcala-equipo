@@ -25,6 +25,8 @@ frigate/config.ejemplo.yml):
   salon   el resto del piso del lado del cliente
   fila    donde el cliente empieza a pedir
   caja    donde paga
+  vereda  la vereda que se ve por la vidriera, del lado de afuera (opcional,
+          167): cuenta a los que pasan frente al local; no es «adentro»
 
 Un local con dos mostradores (el de siempre y, por ejemplo, una heladería)
 puede tener `fila` y `caja` en dos cámaras, una por mostrador: cada aviso
@@ -33,9 +35,10 @@ sale con el número de su cámara. `puerta` y `salon` van en una sola cámara.
 Cómo se cuenta:
 - ENTRÓ: una persona que apareció primero en `puerta` y después pisó `salon`,
   `fila` o `caja`. La que aparece adentro y termina en la puerta, salió.
-- PASÓ: cada persona distinta que pisa `salon`, una vez, venga de donde venga.
-  Es la circulación: si la zona incluye la vereda que se ve por el vidrio,
-  cuenta también a quien camina frente al local sin entrar.
+- PASÓ: cada persona distinta que pisa `salon` o `vereda`, una vez, venga de
+  donde venga. Es la circulación: con `vereda`, la gente que camina frente al
+  local. Pisar la vereda no cuenta para saber por dónde apareció: el que
+  camina por la vereda, cruza frente a la puerta y entra, ENTRÓ.
 - ESPERA: lo que pasa entre que pisa `fila` y que llega a `caja`.
 - EN LA CAJA: lo que estuvo parada en `caja`, si fueron 8 segundos o más.
 - LLEGÓ A LA CAJA (a_caja): cada persona distinta, una vez, cuando suma
@@ -63,7 +66,7 @@ from datetime import datetime, timedelta, timezone
 log = logging.getLogger("puente")
 
 TRAMO_S = 900
-PUERTA, SALON, FILA, CAJA = "puerta", "salon", "fila", "caja"
+PUERTA, SALON, FILA, CAJA, VEREDA = "puerta", "salon", "fila", "caja", "vereda"
 DEL_CLIENTE = {PUERTA, SALON, FILA, CAJA}
 ADENTRO = {SALON, FILA, CAJA}
 ESPERA_MIN_S = 5            # menos que esto no es una espera: pasó de largo
@@ -232,13 +235,14 @@ class Diario:
                                       "caja_desde": None, "caja_primera": None, "caja_s": 0.0, "conto_caja": False,
                                       "conto_salon": False, "zonas": set(), "fuera": False, "visto": t}
         nuevas = zonas - p["zonas"]
-        if p["primera"] is None and zonas:
+        locales = zonas - {VEREDA}     # la vereda no dice por dónde apareció (167)
+        if p["primera"] is None and locales:
             # Si aparece en dos zonas a la vez no se sabe por dónde vino: no cuenta como entrada.
-            p["primera"] = next(iter(zonas)) if len(zonas) == 1 else "varias"
+            p["primera"] = next(iter(locales)) if len(locales) == 1 else "varias"
         if not p["entro"] and p["primera"] == PUERTA and zonas & ADENTRO:
             p["entro"] = True
             self._sumar(t, entraron=1)
-        if SALON in zonas and not p["conto_salon"]:   # la circulación: cada persona distinta que pasa, una vez
+        if zonas & {SALON, VEREDA} and not p["conto_salon"]:   # la circulación: cada persona distinta que pasa, una vez
             p["conto_salon"] = True
             self._sumar(t, pasaron=1)
         if FILA in nuevas and p["fila_desde"] is None:
