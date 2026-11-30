@@ -250,6 +250,14 @@ dueño que el micrófono no tiene señal, igual que con la tablet.
   al servidor, en números, cuánto audio mandó, a qué nivel entra el
   micrófono y cuánto amplificó.
 
+### En una PC, en vez de la Raspberry
+
+El mismo instalador corre en una PC chica con procesador Intel y Ubuntu o
+Debian de 64 bits. No hace falta el AI HAT+: Frigate mira con OpenVINO, en la
+gráfica integrada (`/dev/dri/renderD128`) o, si no hay, en el procesador. El
+instalador se da cuenta solo, cambia el detector de la plantilla y pone
+`FRIGATE_DISPOSITIVO` en el `.env`. `./instalar.sh --controlador` no aplica.
+
 ### Con la cámara, en vez de un micrófono
 
 El oído también puede sacar el audio de una cámara con RTSP (`OIDO_FUENTE=rtsp`,

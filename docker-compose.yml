@@ -26,7 +26,9 @@ services:
       - mosquitto
     env_file: .env
     devices:
-      - /dev/hailo0
+      # Con qué mira: el Hailo de la Raspberry o, en una PC, la gráfica de
+      # Intel (/dev/dri/renderD128). En una PC lo pone ./instalar.sh en el .env.
+      - ${FRIGATE_DISPOSITIVO:-/dev/hailo0}
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - ./frigate:/config

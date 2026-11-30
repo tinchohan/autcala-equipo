@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# El instalador del equipo del local. Se corre en la Raspberry Pi, parado en
-# esta carpeta:
+# El instalador del equipo del local. Se corre en la Raspberry Pi (o en una PC
+# con Intel y Ubuntu o Debian: ver «En una PC» en el README), parado en esta
+# carpeta:
 #
 #     ./instalar.sh                 instala Docker si falta, prepara todo y lo levanta
 #     ./instalar.sh --configurar    pregunta el link de la caja, el PIN, el horario y el grabador
@@ -52,6 +53,14 @@ for arg in "$@"; do
 done
 
 SISTEMA="$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-desconocido}")"
+
+# La Raspberry Pi (aarch64) mira con el Hailo. Una PC (x86_64) no lo tiene:
+# Frigate mira con OpenVINO, en la gráfica integrada de Intel si está y, si
+# no, en el procesador. El oído y el puente son los mismos en las dos.
+ARQ="$(uname -m)"
+PC=no
+if [ "$ARQ" = "x86_64" ]; then PC=si; fi
+GRAFICA=/dev/dri/renderD128
 
 # ── El .env, de a una línea ─────────────────────────────────────────────────
 actual() {  # actual CLAVE: lo que dice hoy el .env
@@ -119,13 +128,18 @@ local_y_pin() {  # pregunta el link de la caja y el PIN (Enter deja lo que estab
 
 estado() {
   dice "Cómo está el equipo"
-  if [ "$(uname -m)" = "aarch64" ]; then bien "sistema de 64 bits ($SISTEMA)"; else falta "esto no es una Raspberry Pi de 64 bits ($(uname -m))"; fi
+  if [ "$PC" = si ]; then bien "una PC de 64 bits ($SISTEMA)"
+  elif [ "$ARQ" = "aarch64" ]; then bien "sistema de 64 bits ($SISTEMA)"
+  else falta "esto no es una Raspberry Pi ni una PC de 64 bits ($ARQ)"; fi
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
     bien "Docker $(docker --version | awk '{print $3}' | tr -d ,)"
   else
     falta "Docker (lo instala este programa)"
   fi
-  if [ -e /dev/hailo0 ]; then
+  if [ "$PC" = si ]; then
+    if [ -e "$GRAFICA" ]; then bien "la gráfica integrada está ($GRAFICA): Frigate mira con ella"
+    else bien "no veo una gráfica integrada: Frigate mira con el procesador"; fi
+  elif [ -e /dev/hailo0 ]; then
     bien "el Hailo está (/dev/hailo0), controlador $(cat /sys/module/hailo_pci/version 2>/dev/null || echo '?')"
   else
     falta "el Hailo no aparece (/dev/hailo0): revisar la cinta del AI HAT+ o correr ./instalar.sh --controlador"
@@ -301,7 +315,7 @@ camara() {
 
 if [ "$SOLO_ESTADO" = si ]; then estado; exit 0; fi
 
-[ "$(uname -m)" = "aarch64" ] || corta "Este programa es para la Raspberry Pi (64 bits). Acá hay $(uname -m)."
+[ "$ARQ" = "aarch64" ] || [ "$PC" = si ] || corta "Este programa es para una Raspberry Pi o una PC de 64 bits. Acá hay $ARQ."
 [ "$(id -u)" -ne 0 ] || corta "Corrélo con tu usuario, sin sudo: pide la clave sólo cuando hace falta."
 
 # ── 0. Tailscale (sólo si se pidió) ─────────────────────────────────────────
@@ -386,6 +400,7 @@ limpiar_driver_viejo() {  # saca cualquier driver del Hailo que no sea el de Fri
 }
 
 if [ "$CONTROLADOR" = si ]; then
+  [ "$PC" != si ] || corta "En una PC no hay Hailo: no hace falta ningún controlador."
   dice "El controlador del Hailo para Frigate ($VER_HAILO_FRIGATE)"
   ver_actual="$(cat /sys/module/hailo_pci/version 2>/dev/null || true)"
   hay_apt=no
@@ -429,10 +444,48 @@ if [ ! -f frigate/config.yml ]; then
   bien "la configuración de Frigate, desde la plantilla"
 fi
 
+detector_pc() {  # en una PC, cambia el detector del Hailo de la plantilla por OpenVINO (una sola vez)
+  grep -q 'type: hailo8l' frigate/config.yml 2>/dev/null || return 0
+  local donde=CPU tmp
+  if [ -e "$GRAFICA" ]; then donde=GPU; fi
+  tmp="$(mktemp)"
+  awk -v donde="$donde" '
+    /^detectors:/ {
+      saltar = 1
+      print "detectors:"
+      print "  ov:"
+      print "    type: openvino"
+      print "    device: " donde
+      print ""
+      print "# El modelo que trae Frigate para OpenVINO (SSDLite MobileNet v2): no hay que bajar nada."
+      print "model:"
+      print "  width: 300"
+      print "  height: 300"
+      print "  input_tensor: nhwc"
+      print "  input_pixel_format: bgr"
+      print "  path: /openvino-model/ssdlite_mobilenet_v2.xml"
+      print "  labelmap_path: /openvino-model/coco_91cl_bkgr.txt"
+      print ""
+      next
+    }
+    /^objects:/ { saltar = 0 }
+    !saltar { print }
+  ' frigate/config.yml > "$tmp"
+  cat "$tmp" > frigate/config.yml
+  rm -f "$tmp"
+  REINICIAR_FRIGATE=si
+  bien "Frigate mira con OpenVINO ($donde), sin el Hailo"
+}
+
 REINICIAR_FRIGATE=no
 if [ "$CONFIGURAR" = si ]; then configurar; fi
 if [ "$CAMARA" = si ]; then camara; fi
 if [ "$OIDO_USB" = si ]; then oido_usb; fi
+if [ "$PC" = si ]; then
+  # Lo que el contenedor de Frigate necesita ver: la gráfica, o nada.
+  if [ -e "$GRAFICA" ]; then poner FRIGATE_DISPOSITIVO "$GRAFICA"; else poner FRIGATE_DISPOSITIVO /dev/null; fi
+  detector_pc
+fi
 
 reintentar() {  # reintentar "qué" comando...: hasta 10 veces, 5 s entre medio
   local que="$1"; shift
@@ -445,7 +498,7 @@ reintentar() {  # reintentar "qué" comando...: hasta 10 veces, 5 s entre medio
   done
 }
 
-if [ ! -e /dev/hailo0 ]; then
+if [ "$PC" != si ] && [ ! -e /dev/hailo0 ]; then
   if [ "$(actual OIDO)" != "si" ]; then
     estado
     corta "Sin el Hailo, Frigate no arranca. Si la cinta está bien puesta: ./instalar.sh --controlador. Para usar esta Pi sólo como oído, con un micrófono USB: ./instalar.sh --oido"
