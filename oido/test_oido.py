@@ -416,7 +416,7 @@ ok(lat2["variante"] == 2 and lat2["ns"] == 1 and lat2["agc"] == 1 and lat2["ec"]
    and lat["vosk_diag"]["ns"] == 0 and lat["vosk_diag"]["agc"] == 0,
    "el latido dice con qué cadena se escuchó: 2 = con el filtro de ruido y la ganancia del navegador")
 _main = FUENTE.split("def main(")[1]
-ok("sigo con la natural" in _main and "seg.cortar()" in _main.split("toca != limpia")[1][:300],
+ok("sigo con la natural" in _main and "seg.cortar()" in _main.split("toca != canal.limpia")[1][:300],
    "si la limpieza no se puede prender, sigue con la natural; y al cambiar de cadena se cierra el tramo")
 
 print("\n== leer el audio de ffmpeg ==")
@@ -433,6 +433,57 @@ _cs = list(oido.cuadros_de(_leer))
 ok(_cs == [b"a" * 100 + b"b" * 540, b"c" * 640, b"d" * 300 + b"e" * 340] and max(_pedidos) == oido.FRAME_BYTES
    and _pedidos[1] == 540,
    "un pipe que entrega de a pedazos no corta el audio: se junta hasta completar cada cuadro (y lo que sobra al final se tira)")
+
+print("\n== varias cámaras, cada una en su canal (169) ==")
+for _k in [k for k in os.environ if k.startswith(("FRIGATE_CAMARA", "OIDO_CAMARAS", "OIDO_PUESTO", "OIDO_RUTA", "FRIGATE_RTSP"))]:
+    os.environ.pop(_k)
+ok(oido.canales() == [(1, "")], "sin OIDO_CAMARAS, una sola cámara, como siempre")
+os.environ["OIDO_PUESTO"] = "ABC"
+ok(oido.canales() == [(1, "abc")], "con OIDO_PUESTO, el puesto de siempre (125)")
+os.environ["OIDO_CAMARAS"] = " 1:Caja , 2: El   salón ,2:otra, 9:lejos, x:y, 3"
+ok(oido.canales() == [(1, "Caja"), (2, "El salón"), (3, "Cámara 3")],
+   "OIDO_CAMARAS dice qué cámaras escuchan y con qué nombre; las repetidas, las de más de seis y las mal escritas no van")
+os.environ.update({"FRIGATE_RTSP_USER": "u", "FRIGATE_RTSP_PASSWORD": "c", "FRIGATE_CAMARA_IP": "10.0.0.5",
+                   "FRIGATE_CAMARA2_IP": "10.0.0.6", "FRIGATE_CAMARA3_IP": "10.0.0.7", "FRIGATE_CAMARA3_USER": "otro",
+                   "FRIGATE_CAMARA3_PASSWORD": "x%40y", "FRIGATE_CAMARA3_RUTA": "/live", "FRIGATE_CAMARA3_PUERTO": "8554"})
+ok(oido.url_rtsp() == "rtsp://u:c@10.0.0.5:554/stream1" and oido.url_rtsp(2) == "rtsp://u:c@10.0.0.6:554/stream1"
+   and oido.url_rtsp(3) == "rtsp://otro:x%40y@10.0.0.7:8554/live" and oido._entrada(2)[-1] == oido.url_rtsp(2),
+   "cada cámara con su dirección; el usuario y la clave de siempre, salvo que tenga los suyos")
+for _k in [k for k in os.environ if k.startswith(("FRIGATE_CAMARA", "OIDO_CAMARAS", "OIDO_PUESTO", "FRIGATE_RTSP"))]:
+    os.environ.pop(_k)
+
+
+class CajaCanal(CajaFalsa):
+    def mandar_tramo(self, pcm, dur, desde, ahora, puesto=""):
+        self.subidos.append((desde, puesto))
+        return True
+
+
+cc = CajaCanal([])
+mj = oido.Mensajero(cc, reloj=lambda: 1000.0, canales=2)
+mj.tramo(dict(tramo_de(1.0), puesto="Caja"))
+mj.tramo(tramo_de(2.0))
+mj.paso(), mj.paso()
+ok(cc.subidos == [(1.0, "Caja"), (2.0, "")] and mj.cola_max == 2 * oido.COLA_MAX,
+   "cada tramo sube con el canal de su cámara; la cola tiene lugar para todas")
+_ca, _cb = oido.Canal(1, "Caja"), oido.Canal(2, "Salón")
+_ca.minuto.cuadros, _ca.minuto.crudo_max, _ca.minuto.tramos, _ca.minuto.segundos = 3000, -30.0, 2, 20.0
+_cb.minuto.cuadros, _cb.minuto.crudo_max, _cb.minuto.tramos, _cb.minuto.segundos = 3000, -40.0, 1, 5.0
+_l = oido.latido_de([_ca, _cb], None, 0)
+ok(_l["mic"] == "ok" and _l["voz_s"] == 25 and _l["vosk_diag"]["tramos"] == 3 and _l["vosk_diag"]["crudo_max"] == -30
+   and _l["vosk_diag"]["canales"] == 2 and _l["vosk_diag"]["canales_mudos"] == 0 and _ca.minuto.cuadros == 0,
+   "el latido es de todas las cámaras juntas, y empieza un minuto nuevo")
+_ca.minuto.cuadros, _ca.minuto.crudo_max = 3000, -30.0
+_l = oido.latido_de([_ca, _cb], None, 0)
+ok(_l["mic"] == "sin_senal" and _l["vosk_diag"]["canales_mudos"] == 1,
+   "si una cámara se calla, el latido avisa «sin señal» aunque la otra siga oyendo")
+_ca.minuto.cuadros, _ca.minuto.crudo_max = 3000, -30.0
+_l1 = oido.latido_de([_ca], None, 0)
+ok(_l1["mic"] == "ok" and "canales" not in _l1["vosk_diag"], "con una sola cámara, el latido de siempre")
+_esc = FUENTE.split("def escuchar(")[1]
+ok('tramo["puesto"] = canal.puesto' in _esc and "if varios:" in _esc and "capturar(canal.numero)" in _esc
+   and 'name=f"camara{c.numero}"' in FUENTE and 'puesto="" if varios else lista[0].puesto' in FUENTE,
+   "cada cámara escucha en su hilo; con varias, la caja no tiene un puesto fijo: va el de cada tramo")
 
 print("\n== lo que el código promete (2) ==")
 ok("SinMicrofono" in FUENTE.split("def main(")[1] and "SIN_MIC_S" in FUENTE.split("def main(")[1],

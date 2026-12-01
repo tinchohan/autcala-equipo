@@ -39,6 +39,16 @@ al micrófono no sature. El equipo la vuelve a preguntar cada cinco minutos.
 
 La subida va en un hilo aparte: si la red tarda, la grabación no se corta.
 
+VARIAS CÁMARAS, CADA UNA EN SU CANAL (169). Pedido de Martín del
+2026-12-01. Con OIDO_CAMARAS=1:Caja,2:Salón escuchan las cámaras 1 y 2 a la
+vez, cada una en su hilo (`escuchar`) con su propio corte en tramos y su piso
+de ruido, y cada tramo sale con el nombre de su canal: el servidor arma las
+ventanas de cada una por separado y Gemini las oye juntas pero sin mezclar,
+sabiendo que la misma charla puede llegar por dos lados. La subida y el
+latido son de todas: si alguna se calla, el latido dice «sin señal». Sin
+OIDO_CAMARAS, una sola cámara, como siempre. Los datos de cada cámara son
+los de Frigate: FRIGATE_CAMARA_IP la primera, FRIGATE_CAMARA2_IP la segunda…
+
 Cada tramo va como WAV mono, 16 bits, 16 kHz, que es lo que el servidor pide
 (si no coincide, lo descarta). El equipo abre el «día» de la caja con el PIN,
 igual que la tablet, y lo mantiene vivo con un latido por minuto.
@@ -69,7 +79,7 @@ from datetime import datetime, timezone
 
 log = logging.getLogger("oido")
 
-VERSION = "equipo-oido-2026-11-28"
+VERSION = "equipo-oido-2026-12-01"
 
 # El formato que pide el servidor. Un tramo que no coincida lo descarta.
 RATE = 16000
@@ -418,16 +428,17 @@ class Caja:
         self.ultimo = codigo
         return codigo
 
-    def mandar_tramo(self, pcm: bytes, dur: float, desde: float, ahora: float) -> bool:
+    def mandar_tramo(self, pcm: bytes, dur: float, desde: float, ahora: float, puesto: str = "") -> bool:
         """Un tramo al oído del servidor. True si lo guardó (o si no tiene
         sentido reintentarlo). Con False, `ultimo` dice si conviene reintentar
-        (REINTENTAR)."""
+        (REINTENTAR). `puesto`: el canal de la cámara que lo oyó, con varias (169)."""
         if not self._listo(ahora):
             return False
         campos = {"duracion_s": f"{dur:.2f}",
                   "capturado_en": datetime.fromtimestamp(desde, timezone.utc).isoformat()}
-        if self.puesto:
-            campos["puesto"] = self.puesto   # en un local con varios equipos, cuál es este (125)
+        if puesto or self.puesto:
+            # En un local con varios equipos, cuál es este (125); con varias cámaras, cuál la oyó (169).
+            campos["puesto"] = puesto or self.puesto
         codigo = self._subir(campos, pcm)
         if codigo == 401:                    # el token venció: se entra de nuevo
             self.token = self.turno = ""
@@ -485,8 +496,9 @@ class SoloOir:
     lo que oyó y lo da por enviado."""
     ultimo = 200
 
-    def mandar_tramo(self, pcm: bytes, dur: float, desde: float, ahora: float) -> bool:
-        log.info("oí un tramo de %.1f s, a %.0f dB (no lo mando: MANDAR=no)", dur, nivel_db(pcm))
+    def mandar_tramo(self, pcm: bytes, dur: float, desde: float, ahora: float, puesto: str = "") -> bool:
+        log.info("%soí un tramo de %.1f s, a %.0f dB (no lo mando: MANDAR=no)",
+                 f"[{puesto}] " if puesto else "", dur, nivel_db(pcm))
         return True
 
     def sensibilidad(self, ahora: float) -> float | None:
@@ -502,8 +514,9 @@ class Mensajero:
     reintenta cada REINTENTO_S; si se juntan más de COLA_MAX tramos, se tira el
     más viejo. Nada va al disco."""
 
-    def __init__(self, caja, reloj=time.time, gmax=None):
+    def __init__(self, caja, reloj=time.time, gmax=None, canales: int = 1):
         self.caja, self.reloj = caja, reloj
+        self.cola_max = COLA_MAX * max(1, canales)     # con varias cámaras, lugar para las de todas (169)
         # Cuánto se puede amplificar como mucho (la sensibilidad del panel, u OIDO_GANANCIA).
         self.gmax = gmax or (lambda: ganancia_de(self.umbral))
         self.cola: deque = deque()
@@ -519,7 +532,7 @@ class Mensajero:
 
     def tramo(self, t: dict) -> None:
         with self.lock:
-            if len(self.cola) >= COLA_MAX:
+            if len(self.cola) >= self.cola_max:
                 self.cola.popleft()
                 self.perdidos += 1
             self.cola.append(t)
@@ -554,7 +567,10 @@ class Mensajero:
             t["pcm"], t["g"] = realzar(t["pcm"], self.gmax())
             self.ganancia = t["g"]
             self.nivel_max = max(self.nivel_max, nivel_db(t["pcm"]))
-        hecho = self.caja.mandar_tramo(t["pcm"], t["dur"], t["desde"], ahora)
+        if t.get("puesto"):
+            hecho = self.caja.mandar_tramo(t["pcm"], t["dur"], t["desde"], ahora, puesto=t["puesto"])
+        else:
+            hecho = self.caja.mandar_tramo(t["pcm"], t["dur"], t["desde"], ahora)
         reintentar = not hecho and getattr(self.caja, "ultimo", 0) in REINTENTAR and not getattr(self.caja, "apagado", False)
         if reintentar:
             self.errores += 1
@@ -582,17 +598,50 @@ class SinMicrofono(Exception):
     pass
 
 
-def url_rtsp() -> str:
-    """La dirección RTSP de la cámara para el audio. Usa el canal OIDO_RUTA
-    (por defecto /stream1, el de mejor audio), con el usuario y la clave del
-    .env (ya vienen codificados para la URL)."""
-    usuario = os.environ.get("FRIGATE_RTSP_USER", "")
-    clave = os.environ.get("FRIGATE_RTSP_PASSWORD", "")
-    ip = os.environ.get("FRIGATE_CAMARA_IP", "")
-    puerto = os.environ.get("FRIGATE_CAMARA_PUERTO", "554")
-    ruta = os.environ.get("OIDO_RUTA", "/stream1")
+MAX_CAMARAS = 6
+
+
+def prefijo(n: int) -> str:
+    """Cómo empiezan en el .env los datos de la cámara n: FRIGATE_CAMARA_ la
+    primera (como siempre) y FRIGATE_CAMARA2_, FRIGATE_CAMARA3_… las demás (169)."""
+    return "FRIGATE_CAMARA_" if n == 1 else f"FRIGATE_CAMARA{n}_"
+
+
+def url_rtsp(n: int = 1) -> str:
+    """La dirección RTSP de la cámara n para el audio. La primera usa el canal
+    OIDO_RUTA (por defecto /stream1, el de mejor audio); las demás, su
+    FRIGATE_CAMARAn_RUTA. El usuario y la clave son los de la cámara, si tiene
+    los suyos, o los de siempre del .env (ya vienen codificados para la URL)."""
+    p = prefijo(n)
+    usuario = os.environ.get(p + "USER", "") if n > 1 else ""
+    clave = os.environ.get(p + "PASSWORD", "") if n > 1 else ""
+    if not usuario:
+        usuario = os.environ.get("FRIGATE_RTSP_USER", "")
+        clave = os.environ.get("FRIGATE_RTSP_PASSWORD", "")
+    ip = os.environ.get(p + "IP", "")
+    puerto = os.environ.get(p + "PUERTO", "") or "554"
+    ruta = os.environ.get("OIDO_RUTA", "/stream1") if n == 1 else (os.environ.get(p + "RUTA", "") or "/stream1")
     cred = f"{usuario}:{clave}@" if usuario else ""
     return f"rtsp://{cred}{ip}:{puerto}{ruta}"
+
+
+def canales() -> list:
+    """Las cámaras que escuchan, con el nombre de su canal (169):
+    OIDO_CAMARAS=1:Caja,2:Salón. Cada una manda su audio aparte, como un puesto
+    del local, y el servidor no las mezcla. Vacío (lo de siempre): una sola, la
+    cámara 1, con OIDO_PUESTO. Devuelve [(número, nombre del canal)]."""
+    salida, vistos = [], set()
+    for parte in os.environ.get("OIDO_CAMARAS", "").split(","):
+        numero, _, nombre = parte.strip().partition(":")
+        try:
+            n = int(numero)
+        except ValueError:
+            continue
+        nombre = " ".join(nombre.split())[:30] or f"Cámara {n}"
+        if 1 <= n <= MAX_CAMARAS and n not in vistos:
+            vistos.add(n)
+            salida.append((n, nombre))
+    return salida or [(1, os.environ.get("OIDO_PUESTO", "").strip().lower())]
 
 
 def mic_usb(tarjetas: str) -> str:
@@ -610,10 +659,10 @@ def fuente() -> str:
     return os.environ.get("OIDO_FUENTE", "rtsp").strip().lower() or "rtsp"
 
 
-def _entrada() -> list:
+def _entrada(n: int = 1) -> list:
     """Los argumentos de ffmpeg para la FUENTE del audio: un micrófono USB en
     la Pi (OIDO_FUENTE=usb; OIDO_MIC elige uno, si no, el primero que haya),
-    la cámara por RTSP (rtsp, por defecto) o el micrófono de una PC Windows
+    la cámara n por RTSP (rtsp, por defecto) o el micrófono de una PC Windows
     (mic, con OIDO_MIC = el nombre del micrófono)."""
     f = fuente()
     if f == "usb":
@@ -636,7 +685,7 @@ def _entrada() -> list:
     # -timeout: si la conexión RTSP se cuelga (el Wi-Fi de la cámara es
     # inestable), ffmpeg corta a los 10 s y main() lo vuelve a arrancar, en vez
     # de quedar colgado para siempre.
-    return ["-rtsp_transport", "tcp", "-timeout", "10000000", "-i", url_rtsp()]
+    return ["-rtsp_transport", "tcp", "-timeout", "10000000", "-i", url_rtsp(n)]
 
 
 # El filtro de ffmpeg que limpia el ruido. Con OIDO_DENOISE vacío o "no" no
@@ -655,11 +704,11 @@ def _filtro_denoise() -> str:
     return v
 
 
-def capturar():
-    """Los cuadros de audio, de a FRAME_BYTES, con ffmpeg. Corta cuando ffmpeg
-    se cae (se desenchufó el micrófono, se cortó la cámara); main() lo vuelve
-    a arrancar."""
-    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error"] + _entrada() + ["-vn"]
+def capturar(n: int = 1):
+    """Los cuadros de audio de la cámara n (o del micrófono), de a
+    FRAME_BYTES, con ffmpeg. Corta cuando ffmpeg se cae (se desenchufó el
+    micrófono, se cortó la cámara); `escuchar` lo vuelve a arrancar."""
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error"] + _entrada(n) + ["-vn"]
     filtro = _filtro_denoise()
     if filtro:
         cmd += ["-af", filtro]
@@ -697,6 +746,22 @@ class Minuto:
         self.segundos = 0.0
         self.crudo_max = -120.0
 
+    def oye(self) -> bool:
+        """Sin un solo cuadro en todo el minuto, o con silencio digital puro
+        (todo ceros), el micrófono está desenchufado o muteado."""
+        return self.cuadros > 0 and self.crudo_max > -119
+
+    @classmethod
+    def junto(cls, minutos: list) -> "Minuto":
+        """El minuto de varias cámaras (169), sumado: cuadros, tramos y segundos; el pico más alto."""
+        m = cls()
+        for x in minutos:
+            m.cuadros += x.cuadros
+            m.tramos += x.tramos
+            m.segundos += x.segundos
+            m.crudo_max = max(m.crudo_max, x.crudo_max)
+        return m
+
     def para_latido(self, mensajero: Mensajero | None, variante: int) -> dict:
         errores = perdidos = 0
         umbral, ganancia, nivel = UMBRAL_DE_FABRICA, 0.0, -120.0
@@ -705,10 +770,8 @@ class Minuto:
             ganancia, nivel = mensajero.ganancia, mensajero.nivel_max
             mensajero.errores = mensajero.perdidos = 0
             mensajero.nivel_max = -120.0
-        # Sin un solo cuadro en todo el minuto, o con silencio digital puro (todo
-        # ceros), el micrófono está desenchufado o muteado. Un corte de un
-        # segundo (ffmpeg que se reabre) no alcanza para avisar.
-        oye = self.cuadros > 0 and self.crudo_max > -119
+        # Un corte de un segundo (ffmpeg que se reabre) no alcanza para avisar.
+        oye = self.oye()
         return {
             "escuchando": True, "mic": "ok" if oye else "sin_senal", "voz": self.tramos > 0,
             "nivel": round(nivel) if nivel > -120 else None, "voz_s": round(self.segundos),
@@ -719,6 +782,36 @@ class Minuto:
                           "variante": variante, "ns": int(variante == 2), "ec": 0, "agc": int(variante == 2),
                           "ganancia": round(ganancia * 10)},   # la del último tramo, por diez
         }
+
+
+class Canal:
+    """Una cámara que escucha (169): su número, el nombre de su canal y lo que
+    le pasó en el minuto. Cada una corta su audio en tramos por su cuenta, en
+    su propio hilo; la subida y el latido son de todas."""
+
+    def __init__(self, numero: int, puesto: str = ""):
+        self.numero, self.puesto = numero, puesto
+        self.minuto = Minuto()
+        self.limpia = False                  # si ahora se escucha con la limpieza del navegador
+
+    def cerrar_minuto(self) -> Minuto:
+        m, self.minuto = self.minuto, Minuto()
+        return m
+
+
+def latido_de(lista: list, mensajero, variante: int) -> dict:
+    """El latido del minuto, de todas las cámaras juntas. Con varias, cuenta
+    cuántas son y cuántas no mandaron sonido: si alguna se calló, el
+    micrófono está «sin señal» (se perdió el audio de ese lado del local)."""
+    minutos = [c.cerrar_minuto() for c in lista]
+    datos = Minuto.junto(minutos).para_latido(mensajero, variante)
+    if len(lista) > 1:
+        mudos = sum(1 for m in minutos if not m.oye())
+        datos["vosk_diag"]["canales"] = len(lista)
+        datos["vosk_diag"]["canales_mudos"] = mudos
+        if mudos:
+            datos["mic"] = "sin_senal"
+    return datos
 
 
 def _ms(nombre: str, de_fabrica: int, minimo: int, maximo: int) -> int:
@@ -743,68 +836,97 @@ def main() -> None:
     f = fuente()
     if f == "mic" and not os.environ.get("OIDO_MIC"):
         raise SystemExit("Falta OIDO_MIC: el nombre del micrófono (ffmpeg -list_devices true -f dshow -i dummy)")
-    if f == "rtsp" and not os.environ.get("FRIGATE_CAMARA_IP"):
-        raise SystemExit("Falta la cámara: corré ./instalar.sh --camara (o usá un micrófono USB: ./instalar.sh --oido)")
+    # Las cámaras que escuchan (169). Con un micrófono (usb o mic) es uno solo, como siempre.
+    lista = [Canal(n, p) for n, p in canales()] if f == "rtsp" else [Canal(1, os.environ.get("OIDO_PUESTO", "").strip().lower())]
+    if f == "rtsp":
+        sin_ip = [c.numero for c in lista if not os.environ.get(prefijo(c.numero) + "IP")]
+        if sin_ip == [1]:
+            raise SystemExit("Falta la cámara: corré ./instalar.sh --camara (o usá un micrófono USB: ./instalar.sh --oido)")
+        if sin_ip:
+            raise SystemExit("Falta la dirección de la cámara " + ", ".join(map(str, sin_ip))
+                             + ": corré ./instalar.sh --camara=N para cada una, o sacala de OIDO_CAMARAS")
+    varios = len(lista) > 1
     modo = (os.environ.get("OIDO_MODO", "").strip().lower() or ("corrido" if f == "usb" else "voz"))
     corrido = modo != "voz"
     fija = os.environ.get("OIDO_GANANCIA", "").strip()
 
     caja = SoloOir() if solo else Caja(os.environ.get("API", "https://api-bis.autcala.com/api/v1"),
                                        os.environ["LOCAL_ID"], os.environ["PIN"],
-                                       puesto=os.environ.get("OIDO_PUESTO", "").strip().lower())
+                                       puesto="" if varios else lista[0].puesto)
     def gmax() -> float:
         try:
             return max(1.0, min(50.0, float(fija)))
         except ValueError:
             return ganancia_de(mensajero.umbral)
 
-    mensajero = Mensajero(caja, gmax=gmax)
+    mensajero = Mensajero(caja, gmax=gmax, canales=len(lista))
     threading.Thread(target=mensajero.correr, name="subida", daemon=True).start()
-    vad = None
+    ajustes = {
+        "corrido": corrido, "vad": int(os.environ.get("OIDO_VAD", "2")), "cadena": cadena(), "varios": varios,
+        "silencio_ms": _ms("OIDO_SILENCIO_MS", SILENCIO_FIN_MS, 200, 10000),
+        "pre_ms": _ms("OIDO_PREROLL_MS", PRE_ROLL_MS, 0, 3000),
+        # La puerta de nivel: cuántos dB sobre el ruido de fondo tiene que sonar un cuadro para contar como voz.
+        "puerta_db": float(_ms("OIDO_PUERTA_DB", 0, 0, 40)) or None,
+    }
     if not corrido:
         import webrtcvad   # sólo hace falta acá: las pruebas no lo usan
-        vad = webrtcvad.Vad(int(os.environ.get("OIDO_VAD", "2")))
-    silencio_ms = _ms("OIDO_SILENCIO_MS", SILENCIO_FIN_MS, 200, 10000)
-    pre_ms = _ms("OIDO_PREROLL_MS", PRE_ROLL_MS, 0, 3000)
-    # La puerta de nivel: cuántos dB sobre el ruido de fondo tiene que sonar un cuadro para contar como voz.
-    puerta_db = float(_ms("OIDO_PUERTA_DB", 0, 0, 40)) or None
-    piso = Piso()
+        webrtcvad.Vad(ajustes["vad"])        # que un número raro falle ya, y no en cada cámara
     nombres = {"usb": "un micrófono USB", "mic": "el micrófono de la PC", "rtsp": "la cámara"}
+    silencio_ms, pre_ms, puerta_db = ajustes["silencio_ms"], ajustes["pre_ms"], ajustes["puerta_db"]
     log.info("oído %s, por %s, %s", "de prueba: NO manda nada" if solo else "del local " + os.environ["LOCAL_ID"],
-             nombres.get(f, f), "de corrido en tramos de 45 s" if corrido
+             (", ".join(f"la cámara {c.numero} («{c.puesto}»)" for c in lista) if varios else nombres.get(f, f)),
+             "de corrido en tramos de 45 s" if corrido
              else f"sólo lo que suena a voz (un silencio de {silencio_ms} ms cierra el tramo; {pre_ms} ms de antes; "
                   + (f"puerta de {puerta_db:g} dB sobre el ruido de fondo)" if puerta_db else "sin puerta de nivel)"))
     if _filtro_denoise():
         log.info("limpieza de ruido activada (OIDO_DENOISE): %s", _filtro_denoise())
-    cad = cadena()
+
+    # Cada cámara escucha en su hilo; este, cada minuto, manda el latido de todas.
+    for c in lista:
+        threading.Thread(target=escuchar, args=(c, mensajero, ajustes), name=f"camara{c.numero}", daemon=True).start()
+    prox_latido = time.time() + LATIDO_S
+    while True:
+        time.sleep(1)
+        ahora = time.time()
+        if ahora >= prox_latido:
+            mensajero.latir(latido_de(lista, mensajero, 2 if lista[0].limpia else 1 if corrido else 0))
+            prox_latido = ahora + LATIDO_S
+
+
+def escuchar(canal: Canal, mensajero: Mensajero, ajustes: dict) -> None:
+    """Lo que hace cada cámara, para siempre: abre su audio, lo corta en tramos
+    y los deja en la cola de subida (con su canal, si hay varias). Si el audio
+    se corta, lo vuelve a abrir."""
+    corrido, puerta_db, varios = ajustes["corrido"], ajustes["puerta_db"], ajustes["varios"]
+    quien = f"[{canal.puesto}] " if varios else ""
+    vad = None
+    if not corrido:
+        import webrtcvad
+        vad = webrtcvad.Vad(ajustes["vad"])
+    cad = ajustes["cadena"]
     nav = None
     if cad != "natural":
         try:
             nav = Navegador()
-            log.info("cadena de audio: %s", "la limpieza del navegador, siempre" if cad == "navegador"
+            log.info("%scadena de audio: %s", quien, "la limpieza del navegador, siempre" if cad == "navegador"
                      else "media hora natural y media hora con la limpieza del navegador")
         except Exception as e:  # noqa: BLE001
-            log.error("no pude prender la limpieza del navegador (%s): sigo con la natural", type(e).__name__)
+            log.error("%sno pude prender la limpieza del navegador (%s): sigo con la natural", quien, type(e).__name__)
             cad = "natural"
+    piso = Piso()
 
-    minuto = Minuto()
-    prox_latido = 0.0
-    limpia = False                          # si ahora se escucha con la limpieza del navegador
-
-    def latir(ahora: float) -> None:
-        nonlocal minuto, prox_latido
-        if ahora < prox_latido:
-            return
-        mensajero.latir(minuto.para_latido(mensajero, 2 if limpia else 1 if corrido else 0))
-        minuto = Minuto()
-        prox_latido = ahora + LATIDO_S
+    def dejar(tramo: dict) -> None:
+        if varios:
+            tramo["puesto"] = canal.puesto
+        mensajero.tramo(tramo)
 
     while True:
-        seg = Corrido() if corrido else Segmentador(silencio_ms, pre_ms)
+        seg = Corrido() if corrido else Segmentador(ajustes["silencio_ms"], ajustes["pre_ms"])
         espera = REINTENTO_S
         try:
-            for cuadro in capturar():
+            for cuadro in capturar(canal.numero):
                 ahora = time.time()
+                minuto = canal.minuto
                 minuto.cuadros += 1
                 db = nivel_db(cuadro)
                 if db > minuto.crudo_max:
@@ -814,13 +936,13 @@ def main() -> None:
                     # a su media hora ya acostumbrado al ruido del local.
                     limpio = nav.cuadro(cuadro)
                     toca = toca_navegador(cad, ahora)
-                    if toca != limpia:
+                    if toca != canal.limpia:
                         # Al cambiar de cadena se cierra el tramo: ninguno mezcla las dos.
-                        limpia = toca
+                        canal.limpia = toca
                         resto = seg.cortar()
                         if resto:
-                            mensajero.tramo(resto)
-                    if limpia:
+                            dejar(resto)
+                    if canal.limpia:
                         cuadro = limpio
                 # El reloj del cuadro: ahora, menos lo que dura (llega apenas termina).
                 es_voz = True
@@ -834,18 +956,16 @@ def main() -> None:
                 if tramo:
                     minuto.tramos += 1
                     minuto.segundos += tramo["dur"]
-                    mensajero.tramo(tramo)
-                latir(ahora)
-            log.warning("se cortó el audio; lo vuelvo a abrir")
+                    dejar(tramo)
+            log.warning("%sse cortó el audio; lo vuelvo a abrir", quien)
         except SinMicrofono as e:
-            log.error("%s: vuelvo a buscar en %d s", e, SIN_MIC_S)
+            log.error("%s%s: vuelvo a buscar en %d s", quien, e, SIN_MIC_S)
             espera = SIN_MIC_S
         except Exception as e:  # noqa: BLE001
-            log.error("se cortó la captura (%s); reintento en %d s", type(e).__name__, REINTENTO_S)
+            log.error("%sse cortó la captura (%s); reintento en %d s", quien, type(e).__name__, REINTENTO_S)
         resto = seg.cortar()
         if resto:
-            mensajero.tramo(resto)
-        latir(time.time())
+            dejar(resto)
         time.sleep(espera)
 
 

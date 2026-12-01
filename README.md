@@ -167,6 +167,35 @@ su pantalla.
 Antes conviene confirmar la cámara en VLC:
 `rtsp://usuario:clave@IP:554/stream1`
 
+Si Frigate ya leía esa cámara, volver a correrlo sólo cambia la dirección en el
+`.env`: las zonas dibujadas quedan como están. También anota la placa (MAC) de
+la cámara: `buscar_camara.py` la busca cada cinco minutos y, si el router le
+dio otra dirección (pasa después de un corte de luz), corrige el `.env` y
+vuelve a levantar el equipo solo. El instalador lo deja en el crontab del
+usuario; lo que cambia queda anotado en `datos/buscar_camara.log`.
+
+### Más cámaras (de la 2 a la 6)
+
+```
+./instalar.sh --camara=2
+```
+
+Con la cámara 1 ya andando, suma otra: su IP, puerto, ruta y, si no usa el
+mismo usuario y clave que la primera, los suyos (lo más simple es crear la
+misma «Cuenta de cámara» en todas). La agrega a Frigate sin zonas (se dibujan
+en su pantalla) y sin tocar las de las otras. OJO con la cuenta de gente: si
+una cámara ya tiene `puerta` y `salon`, a las demás no les pongas esas zonas,
+o la misma persona se cuenta dos veces.
+
+Después pregunta si **también escucha**. Si escucha, su audio va en su propio
+canal, con un nombre («Caja», «Caja 2», «Salón»), en `OIDO_CAMARAS=1:Caja,2:Salón`.
+Los canales no se mezclan: el servidor arma el audio de cada uno aparte y
+Gemini los oye juntos en el mismo pedido, avisado de que una misma charla
+puede llegar por dos micrófonos, para contarla una sola vez. Cada cámara que
+escucha suma su costo de Gemini; conviene que escuchen sólo las que están
+donde se cobra. Una Tapo acepta dos conexiones: una para Frigate y otra para el
+oído, así que alcanza.
+
 ## Entrar al equipo sin ir al local
 
 ```

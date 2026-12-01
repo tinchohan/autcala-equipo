@@ -7,6 +7,7 @@
 #     ./instalar.sh --configurar    pregunta el link de la caja, el PIN, el horario y el grabador
 #     ./instalar.sh --oido          deja la Pi escuchando con un micrófono USB (no hace falta el AI HAT+)
 #     ./instalar.sh --camara        usa una cámara sola por su dirección RTSP (una Tapo, etc.)
+#     ./instalar.sh --camara=2      le suma otra cámara (de 2 a 6), con su canal de audio si escucha
 #     ./instalar.sh --controlador   instala el controlador del Hailo que pide Frigate
 #     ./instalar.sh --remoto        pone este equipo en Tailscale, para entrarle desde otro lado
 #     ./instalar.sh --estado        sólo dice cómo está cada cosa
@@ -47,7 +48,11 @@ for arg in "$@"; do
     --oido) OIDO_USB=si ;;
     --remoto) REMOTO=si ;;
     --estado) SOLO_ESTADO=si ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --camara=*)
+      CAMARA="${arg#--camara=}"
+      [[ "$CAMARA" =~ ^[1-6]$ ]] || corta "La cámara va del 1 al 6: ./instalar.sh --camara=2"
+      [ "$CAMARA" != 1 ] || CAMARA=si ;;
+    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) corta "No conozco la opción $arg. Probá ./instalar.sh --help" ;;
   esac
 done
@@ -159,6 +164,12 @@ estado() {
     if [ "$hay" -gt 0 ]; then bien "Frigate lee clips de prueba ($hay de 4 en clips/)"; else falta "los clips de prueba (clips/camara1.mp4 … camara4.mp4)"; fi
   elif [ -f frigate/config.yml ] && grep -q '{FRIGATE_CAMARA_IP}' frigate/config.yml; then
     bien "Frigate lee la cámara $(actual FRIGATE_CAMARA_IP)"
+    local m
+    for m in 2 3 4 5 6; do
+      if grep -qE "^  camara${m}:" frigate/config.yml; then
+        bien "y la cámara $m: $(actual "FRIGATE_CAMARA${m}_IP")"
+      fi
+    done
   elif [ -f frigate/config.yml ]; then
     bien "Frigate lee las cámaras del grabador $(actual FRIGATE_NVR_IP)"
   fi
@@ -170,6 +181,8 @@ estado() {
   if [ "$(actual OIDO)" = "si" ]; then
     if [ "$(actual OIDO_FUENTE)" = "usb" ]; then
       if [ -n "$(mic_usb)" ]; then bien "el oído escucha por el micrófono USB: $(mic_usb_nombre)"; else falta "el micrófono USB (enchufalo: el oído lo busca solo cada 30 s)"; fi
+    elif [ -n "$(actual OIDO_CAMARAS)" ]; then
+      bien "el oído escucha por las cámaras, cada una en su canal: $(actual OIDO_CAMARAS)"
     else
       bien "el oído escucha por: $(actual OIDO_FUENTE)"
     fi
@@ -304,13 +317,150 @@ camara() {
     poner FRIGATE_CAMARA_RUTA "$ruta"
   fi
   [ -n "$(actual FRIGATE_CAMARA_RUTA)" ] || poner FRIGATE_CAMARA_RUTA /stream1
-  if [ -f frigate/config.yml ] && ! grep -q '{FRIGATE_CAMARA_IP}' frigate/config.yml; then
-    cp frigate/config.yml "frigate/config.yml.bak-$(date +%Y%m%d-%H%M%S)"
+  anotar_mac FRIGATE_CAMARA_ "$(actual FRIGATE_CAMARA_IP)"
+  if [ -f frigate/config.yml ] && grep -q '{FRIGATE_CAMARA_IP}' frigate/config.yml; then
+    # Ya lee una cámara sola: sólo cambió el .env, y las zonas dibujadas quedan como están.
+    bien "Frigate sigue con su configuración (y sus zonas): sólo cambió la dirección de la cámara"
+  else
+    if [ -f frigate/config.yml ]; then cp frigate/config.yml "frigate/config.yml.bak-$(date +%Y%m%d-%H%M%S)"; fi
+    cp frigate/config.una-camara.ejemplo.yml frigate/config.yml
+    bien "Frigate lee la cámara $(actual FRIGATE_CAMARA_IP). Las zonas se corrigen en su pantalla."
   fi
-  cp frigate/config.una-camara.ejemplo.yml frigate/config.yml
   REINICIAR_FRIGATE=si
   chmod 600 .env
-  bien "Frigate lee la cámara $(actual FRIGATE_CAMARA_IP). Las zonas se corrigen en su pantalla."
+}
+
+anotar_mac() {  # anotar_mac PREFIJO IP: la placa (MAC) de la cámara, para que buscar_camara.py la siga si cambia de dirección
+  local p="$1" ip="$2" mac
+  [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+  ping -c 1 -W 1 "$ip" >/dev/null 2>&1 || true
+  mac="$(ip neigh show "$ip" 2>/dev/null | awk '/lladdr/ {print tolower($5); exit}' || true)"
+  if [ -n "$mac" ]; then
+    poner "${p}MAC" "$mac"
+    bien "la cámara tiene la placa $mac: si el router le cambia la dirección, el equipo la vuelve a encontrar"
+  else
+    falta "no vi la placa (MAC) de la cámara en $ip: si el router le cambia la dirección, hay que corregirla a mano"
+  fi
+}
+
+nombre_canal() {  # el nombre de un canal sin lo que rompería OIDO_CAMARAS o el .env (las tildes quedan)
+  printf '%s' "$1" | tr -d ',:=$"`\\<>;&|' | sed 's/^ *//; s/ *$//'
+}
+
+canales_oido() {  # canales_oido N NOMBRE|"": pone (o saca, sin nombre) la cámara N de OIDO_CAMARAS
+  local n="$1" nombre="$2" parte salida="" partes=()
+  IFS=, read -r -a partes <<< "$(actual OIDO_CAMARAS)"
+  for parte in "${partes[@]}"; do
+    [ -z "$parte" ] || [ "${parte%%:*}" = "$n" ] || salida="${salida:+$salida,}$parte"
+  done
+  if [ -n "$nombre" ]; then salida="${salida:+$salida,}$n:$nombre"; fi
+  poner OIDO_CAMARAS "$(printf '%s' "$salida" | tr ',' '\n' | sort -t: -k1,1n | paste -sd, -)"
+}
+
+otra_camara() {  # otra_camara N: suma la cámara N (de 2 a 6) a un equipo que ya lee la cámara 1 por RTSP
+  local n="$1" p="FRIGATE_CAMARA${1}_" ip puerto usuario clave ruta r nombre uno cred tmp
+  dice "La cámara $n"
+  [ -f frigate/config.yml ] && grep -q '{FRIGATE_CAMARA_IP}' frigate/config.yml \
+    || corta "Primero la cámara 1, sola: ./instalar.sh --camara  (y después ./instalar.sh --camara=$n)"
+  echo "Otra cámara con RTSP en la misma red. Frigate la mira y, si querés, también"
+  echo "escucha: su audio va en su propio canal y no se mezcla con el de las otras."
+  echo "Enter deja lo que ya estaba [entre corchetes]."
+  read -r -p "IP de la cámara $n [$(actual "${p}IP")]: " ip
+  if [ -n "$ip" ]; then
+    [[ "$ip" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || corta "«$ip» no es una IP ni un nombre. Va como 192.168.1.62."
+    poner "${p}IP" "$ip"
+  fi
+  [ -n "$(actual "${p}IP")" ] || corta "Sin la IP de la cámara no puedo seguir."
+  read -r -p "Puerto del video (RTSP) [$([ -n "$(actual "${p}PUERTO")" ] && actual "${p}PUERTO" || echo 554)]: " puerto
+  if [ -n "$puerto" ]; then
+    [[ "$puerto" =~ ^[0-9]{1,5}$ ]] && [ "$puerto" -ge 1 ] && [ "$puerto" -le 65535 ] || corta "«$puerto» no es un puerto. El de siempre es 554."
+    poner "${p}PUERTO" "$puerto"
+  fi
+  [ -n "$(actual "${p}PUERTO")" ] || poner "${p}PUERTO" 554
+  read -r -p "Ruta del video [$([ -n "$(actual "${p}RUTA")" ] && actual "${p}RUTA" || echo /stream1)]: " ruta
+  if [ -n "$ruta" ]; then
+    [ "${ruta#/}" = "$ruta" ] && ruta="/$ruta"
+    poner "${p}RUTA" "$ruta"
+  fi
+  [ -n "$(actual "${p}RUTA")" ] || poner "${p}RUTA" /stream1
+  echo "Lo más simple es que todas las cámaras tengan el mismo usuario y clave de cámara."
+  read -r -p "Usuario de la cámara $n (Enter: el mismo de la cámara 1) [$([ -n "$(actual "${p}USER")" ] && actual "${p}USER" || actual FRIGATE_RTSP_USER)]: " usuario
+  if [ -n "$usuario" ] && [ "$(codificar "$usuario")" != "$(actual FRIGATE_RTSP_USER)" ]; then
+    poner "${p}USER" "$(codificar "$usuario")"
+    read -r -s -p "Clave de la cámara $n (no se ve al escribirla): " clave
+    echo
+    [ -n "$clave" ] || corta "Con otro usuario hace falta su clave."
+    poner "${p}PASSWORD" "$(codificar "$clave")"
+  fi
+  anotar_mac "$p" "$(actual "${p}IP")"
+  # En Frigate: la cámara N, sin zonas (se dibujan en su pantalla). Si ya estaba, no se toca.
+  if [ -n "$(actual "${p}USER")" ]; then cred="{${p}USER}:{${p}PASSWORD}"; else cred="{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}"; fi
+  if grep -qE "^  camara${n}:" frigate/config.yml; then
+    if ! grep -qF "rtsp://${cred}@" frigate/config.yml; then
+      falta "frigate/config.yml ya tiene la camara$n con otro usuario: revisá su dirección a mano"
+    fi
+    bien "Frigate ya tenía la camara$n: queda como estaba, con sus zonas"
+  else
+    cp frigate/config.yml "frigate/config.yml.bak-$(date +%Y%m%d-%H%M%S)"
+    tmp="$(mktemp)"
+    awk -v n="$n" -v url="rtsp://${cred}@{${p}IP}:{${p}PUERTO}{${p}RUTA}" '
+      function bloque() {
+        print "  # La cámara " n ", sumada con ./instalar.sh --camara=" n " (169). Sin zonas: se dibujan"
+        print "  # en la pantalla de Frigate. Si la cuenta de gente ya la hace otra cámara, a esta"
+        print "  # no le pongas puerta ni salon: la misma persona se contaría dos veces."
+        print "  camara" n ":"
+        print "    ffmpeg:"
+        print "      hwaccel_args: \"\""
+        print "      inputs:"
+        print "        - path: " url
+        print "          roles:"
+        print "            - detect"
+        hecho = 1
+      }
+      /^cameras:/ { dentro = 1; print; next }
+      dentro && !hecho && /^[A-Za-z]/ { bloque(); print ""; dentro = 0 }
+      { print }
+      END { if (!hecho) bloque() }
+    ' frigate/config.yml > "$tmp"
+    cat "$tmp" > frigate/config.yml
+    rm -f "$tmp"
+    bien "Frigate mira también la camara$n. Sus zonas (si hacen falta) se dibujan en su pantalla."
+  fi
+  REINICIAR_FRIGATE=si
+  echo
+  echo "Si escucha, su audio va en su propio canal, con un nombre que se ve en el panel"
+  echo "(por ejemplo: Caja, Caja 2, Salón). OJO: cada cámara que escucha suma su costo"
+  echo "de Gemini, y escuchar charlas del salón tiene su lado legal: mejor sólo donde se cobra."
+  read -r -p "¿La cámara $n también escucha? (s/n) " r
+  case "$r" in
+    s)
+      if [ -z "$(actual OIDO_CAMARAS)" ]; then
+        read -r -p "Nombre del canal de la cámara 1 [Caja]: " uno
+        canales_oido 1 "$(nombre_canal "${uno:-Caja}")"
+      fi
+      read -r -p "Nombre del canal de la cámara $n [Caja $n]: " nombre
+      canales_oido "$n" "$(nombre_canal "${nombre:-Caja $n}")"
+      bien "el oído escucha por: $(actual OIDO_CAMARAS)"
+      [ "$(actual OIDO)" = si ] || falta "el oído está apagado (OIDO=no en el .env): prendelo con OIDO=si"
+      ;;
+    n) canales_oido "$n" "" ;;
+    *) corta "Era s o n." ;;
+  esac
+  chmod 600 .env
+}
+
+buscador() {  # deja a buscar_camara.py en el crontab de este usuario, si alguna cámara tiene su MAC anotada
+  grep -qE '^FRIGATE_CAMARA[0-9]*_MAC=..' .env 2>/dev/null || return 0
+  command -v crontab >/dev/null 2>&1 || { falta "no hay crontab: buscar_camara.py no va a correr solo"; return 0; }
+  local aqui actual_cron nuevo
+  aqui="$(pwd)"
+  actual_cron="$(crontab -l 2>/dev/null || true)"
+  nuevo="$(printf '%s\n' "$actual_cron" | grep -v 'buscar_camara.py' | sed '/^$/d' || true)"
+  nuevo="$(printf '%s\n@reboot sleep 90 && python3 %s/buscar_camara.py\n*/5 * * * * python3 %s/buscar_camara.py\n' "$nuevo" "$aqui" "$aqui" | sed '/^$/d')"
+  if [ "$nuevo" != "$(printf '%s\n' "$actual_cron" | sed '/^$/d')" ]; then
+    printf '%s\n' "$nuevo" | crontab -
+    bien "buscar_camara.py corre cada 5 minutos: si una cámara cambia de dirección, la vuelve a encontrar"
+  fi
 }
 
 if [ "$SOLO_ESTADO" = si ]; then estado; exit 0; fi
@@ -479,7 +629,8 @@ detector_pc() {  # en una PC, cambia el detector del Hailo de la plantilla por O
 
 REINICIAR_FRIGATE=no
 if [ "$CONFIGURAR" = si ]; then configurar; fi
-if [ "$CAMARA" = si ]; then camara; fi
+if [ "$CAMARA" = si ]; then camara
+elif [ "$CAMARA" != no ]; then otra_camara "$CAMARA"; fi
 if [ "$OIDO_USB" = si ]; then oido_usb; fi
 if [ "$PC" = si ]; then
   # Lo que el contenedor de Frigate necesita ver: la gráfica, o nada.
@@ -524,6 +675,7 @@ FIN
   exit 0
 fi
 [ -n "$(actual COMPOSE_PROFILES)" ] || poner COMPOSE_PROFILES camaras
+buscador
 
 # ── 4. Levantar ─────────────────────────────────────────────────────────────
 dice "Bajo Frigate y armo el puente (la primera vez tarda varios minutos)"
