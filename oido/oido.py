@@ -57,6 +57,22 @@ La cuenta (Segmentador, Corrido, realzar), el trato con el servidor (Caja) y la
 cola de subida (Mensajero) no dependen de ffmpeg, de la red ni de una
 biblioteca de voz: se prueban con audio y respuestas de mentira
 (test_oido.py). ffmpeg y webrtcvad se usan sólo en main().
+
+SALIR SI LA CÁMARA NO VUELVE (2026-12-10). En una PC (el instalador del
+panel) nadie corrige el .env a mano: si el router le cambia la dirección a la
+cámara, este programa se quedaría buscándola para siempre donde ya no está.
+Con OIDO_SALIR_S (segundos; vacío o 0 = nunca, lo de siempre en el equipo del
+local) el programa TERMINA cuando ninguna cámara dio audio en ese tiempo: el
+que lo corre la vuelve a buscar en la red por su placa y lo arranca de nuevo.
+
+SÓLO CON EL LOCAL ABIERTO (2026-12-11). Pedido de Martín: el audio se manda
+entre la hora en que abre el local y la hora en que cierra (ABRE y CIERRA del
+.env, las mismas que ya usa la cámara; puede cerrar pasada la medianoche).
+Fuera de ese horario el programa sigue prendido, sigue el ruido de fondo y
+manda su latido, pero no arma ni manda ningún tramo: en un local donde algo
+suena toda la noche se pagaba por escuchar eso. Sin ABRE o sin CIERRA (la PC
+de un negocio que no cargó horario) manda siempre, como antes. OIDO_SIEMPRE=si
+vuelve a mandar a toda hora sin tocar el horario de la cámara.
 """
 from __future__ import annotations
 
@@ -75,11 +91,12 @@ import urllib.request
 import wave
 from array import array
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 log = logging.getLogger("oido")
 
-VERSION = "equipo-oido-2026-12-01"
+VERSION = "equipo-oido-2026-12-11"
+ZONA = timezone(timedelta(hours=-3))        # la hora del local: Argentina, sin horario de verano
 
 # El formato que pide el servidor. Un tramo que no coincida lo descarta.
 RATE = 16000
@@ -100,6 +117,7 @@ TRAMO_MAX_FRAMES = TRAMO_MAX_S * 1000 // FRAME_MS
 
 LATIDO_S = 55                               # cada cuánto el equipo le dice al servidor que sigue vivo
 ESPERA_PIN_S = 900                          # un PIN rechazado no se vuelve a probar por 15 minutos
+ESPERA_APAGADO_S = 900                      # ni un «el oído no está prendido» (403): se vuelve a probar en 15 minutos
 SENSIBILIDAD_S = 300                        # cada cuánto se pregunta la sensibilidad que eligió el dueño
 COLA_MAX = 4                                # tramos esperando subir (unos 3 minutos); de ahí, se tira el más viejo
 REINTENTO_S = 5                             # si la red falló, cuánto se espera para reintentar
@@ -357,7 +375,7 @@ class Caja:
 
     def __init__(self, api: str, local_id: str, pin: str, pedir=None, puesto: str = ""):
         self.api, self.local_id, self.pin = api.rstrip("/"), local_id, pin
-        self.token, self.turno, self.no_antes, self.apagado = "", "", 0.0, False
+        self.token, self.turno, self.no_antes, self.apagado_hasta = "", "", 0.0, 0.0
         self.puesto = puesto
         self.ultimo = 0
         self.pedir = pedir or self._pedir
@@ -413,7 +431,7 @@ class Caja:
         return False
 
     def _listo(self, ahora: float) -> bool:
-        if self.apagado:
+        if ahora < self.apagado_hasta:
             return False
         if not self.token and not self._entrar(ahora):
             return False
@@ -449,8 +467,10 @@ class Caja:
             self.turno = ""
             return False
         if codigo == 403:                    # el oído del servidor no está prendido para este local
-            self.apagado = True
-            log.error("el oído del servidor no está prendido para este local: no mando más audio")
+            # Antes de la 196 esto lo dejaba mudo hasta que alguien reiniciara el equipo: un solo 403 (el
+            # operador que apaga y prende el oído, un rechazo suelto de la red) y el local no se oía más.
+            self.apagado_hasta = ahora + ESPERA_APAGADO_S
+            log.error("el oído del servidor no está prendido para este local: no mando audio y pruebo de nuevo en 15 minutos")
             return False
         if codigo == 413:                    # el tramo quedó grande: se descarta, no se reintenta
             log.warning("un tramo quedó demasiado grande y se descartó")
@@ -571,7 +591,7 @@ class Mensajero:
             hecho = self.caja.mandar_tramo(t["pcm"], t["dur"], t["desde"], ahora, puesto=t["puesto"])
         else:
             hecho = self.caja.mandar_tramo(t["pcm"], t["dur"], t["desde"], ahora)
-        reintentar = not hecho and getattr(self.caja, "ultimo", 0) in REINTENTAR and not getattr(self.caja, "apagado", False)
+        reintentar = not hecho and getattr(self.caja, "ultimo", 0) in REINTENTAR and ahora >= getattr(self.caja, "apagado_hasta", 0.0)
         if reintentar:
             self.errores += 1
             return True
@@ -721,6 +741,42 @@ def capturar(n: int = 1):
         proc.wait()
 
 
+def minutos_de(texto: str) -> int:
+    """«07:30» → 450. Lo que no se entiende, -1."""
+    try:
+        h, m = (int(x) for x in texto.strip().split(":"))
+    except (AttributeError, ValueError):
+        return -1
+    return h * 60 + m if 0 <= h < 24 and 0 <= m < 60 else -1
+
+
+def cerrado(t: float, abre: str, cierra: str) -> bool:
+    """Si el local está cerrado en ese momento (igual que en el puente de la
+    cámara). Sirve también cuando cierra pasada la medianoche (abre 08:00,
+    cierra 02:00). Sin horario, o con uno que no se entiende, nunca."""
+    a, c = minutos_de(abre), minutos_de(cierra)
+    if a < 0 or c < 0 or a == c:
+        return False
+    local = datetime.fromtimestamp(t, ZONA)
+    ahora = local.hour * 60 + local.minute
+    abierto = a <= ahora < c if a < c else (ahora >= a or ahora < c)
+    return not abierto
+
+
+def horario() -> tuple:
+    """(abre, cierra) del .env, o ("", "") si no hay horario o si OIDO_SIEMPRE lo saltea."""
+    if os.environ.get("OIDO_SIEMPRE", "no").strip().lower() in ("si", "sí", "1", "true"):
+        return "", ""
+    abre, cierra = os.environ.get("ABRE", "").strip(), os.environ.get("CIERRA", "").strip()
+    return (abre, cierra) if minutos_de(abre) >= 0 and minutos_de(cierra) >= 0 and abre != cierra else ("", "")
+
+
+def toca_salir(ultimo_audio: float, ahora: float, salir_s: float) -> bool:
+    """Si ya pasó tanto sin audio que conviene terminar para que vuelvan a
+    buscar la cámara (OIDO_SALIR_S). Con 0, nunca."""
+    return salir_s > 0 and ahora - ultimo_audio >= salir_s
+
+
 def cuadros_de(leer):
     """Los cuadros enteros, de a FRAME_BYTES, de lo que va entregando `leer`.
     Un pipe puede entregar menos de lo pedido sin que se haya terminado: se
@@ -793,6 +849,7 @@ class Canal:
         self.numero, self.puesto = numero, puesto
         self.minuto = Minuto()
         self.limpia = False                  # si ahora se escucha con la limpieza del navegador
+        self.fuera = False                   # si ahora el local está cerrado: no se arma ni se manda audio
 
     def cerrar_minuto(self) -> Minuto:
         m, self.minuto = self.minuto, Minuto()
@@ -867,6 +924,10 @@ def main() -> None:
         "pre_ms": _ms("OIDO_PREROLL_MS", PRE_ROLL_MS, 0, 3000),
         # La puerta de nivel: cuántos dB sobre el ruido de fondo tiene que sonar un cuadro para contar como voz.
         "puerta_db": float(_ms("OIDO_PUERTA_DB", 0, 0, 40)) or None,
+        # Cuánto se aguanta sin audio antes de terminar, en segundos (0 = nunca): ver «SALIR SI LA CÁMARA NO VUELVE».
+        "salir_s": float(_ms("OIDO_SALIR_S", 0, 0, 86400)),
+        # El horario del local: fuera de él no se manda audio. Ver «SÓLO CON EL LOCAL ABIERTO».
+        "horario": horario(),
     }
     if not corrido:
         import webrtcvad   # sólo hace falta acá: las pruebas no lo usan
@@ -880,6 +941,10 @@ def main() -> None:
                   + (f"puerta de {puerta_db:g} dB sobre el ruido de fondo)" if puerta_db else "sin puerta de nivel)"))
     if _filtro_denoise():
         log.info("limpieza de ruido activada (OIDO_DENOISE): %s", _filtro_denoise())
+    if ajustes["horario"][0]:
+        log.info("mando audio sólo con el local abierto: de %s a %s", *ajustes["horario"])
+    else:
+        log.info("sin horario del local (ABRE y CIERRA): mando audio a toda hora")
 
     # Cada cámara escucha en su hilo; este, cada minuto, manda el latido de todas.
     for c in lista:
@@ -914,6 +979,9 @@ def escuchar(canal: Canal, mensajero: Mensajero, ajustes: dict) -> None:
             log.error("%sno pude prender la limpieza del navegador (%s): sigo con la natural", quien, type(e).__name__)
             cad = "natural"
     piso = Piso()
+    abre, cierra = ajustes.get("horario") or ("", "")
+    salir_s = float(ajustes.get("salir_s") or 0)
+    ultimo_audio = time.time()
 
     def dejar(tramo: dict) -> None:
         if varios:
@@ -926,6 +994,7 @@ def escuchar(canal: Canal, mensajero: Mensajero, ajustes: dict) -> None:
         try:
             for cuadro in capturar(canal.numero):
                 ahora = time.time()
+                ultimo_audio = ahora
                 minuto = canal.minuto
                 minuto.cuadros += 1
                 db = nivel_db(cuadro)
@@ -952,6 +1021,16 @@ def escuchar(canal: Canal, mensajero: Mensajero, ajustes: dict) -> None:
                         # El nivel es el del cuadro como va a salir (ya limpio); el piso se sigue siempre.
                         nivel = nivel_db(cuadro)
                         es_voz = pasa_la_puerta(nivel, piso.cuadro(nivel), puerta_db) and es_voz
+                # Con el local cerrado no se arma ni se manda nada; el tramo que estaba abierto se suelta.
+                fuera = cerrado(ahora, abre, cierra)
+                if fuera != canal.fuera:
+                    canal.fuera = fuera
+                    log.info("%s%s", quien, f"el local cerró ({cierra}): no mando audio hasta las {abre}" if fuera
+                             else f"el local abrió ({abre}): vuelvo a mandar audio")
+                    if fuera:
+                        seg.cortar()
+                if fuera:
+                    continue
                 tramo = seg.cuadro(cuadro, es_voz, ahora - FRAME_MS / 1000.0)
                 if tramo:
                     minuto.tramos += 1
@@ -966,6 +1045,10 @@ def escuchar(canal: Canal, mensajero: Mensajero, ajustes: dict) -> None:
         resto = seg.cortar()
         if resto:
             dejar(resto)
+        if toca_salir(ultimo_audio, time.time(), salir_s):
+            log.error("%shace %d s que no llega audio: termino para que vuelvan a buscar la cámara", quien, int(time.time() - ultimo_audio))
+            time.sleep(2)                # que el registro alcance a escribirse
+            os._exit(3)
         time.sleep(espera)
 
 

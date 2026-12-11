@@ -164,11 +164,13 @@ red = Falso([(200, {"token": "t"}), (200, {"turno": {"id": "t1"}}), (409, {})])
 c = oido.Caja("https://x.test", "l1", "0000", red)
 ok(c.mandar_tramo(PCM, 1.0, 1.0, 1.0) is False and c.turno == "",
    "si el día se cerró (409), se descarta el tramo y se abrirá el día nuevo la próxima")
-red = Falso([(200, {"token": "t"}), (200, {"turno": {"id": "t1"}}), (403, {})])
+red = Falso([(200, {"token": "t"}), (200, {"turno": {"id": "t1"}}), (403, {}), (200, {})])
 c = oido.Caja("https://x.test", "l1", "0000", red)
-ok(c.mandar_tramo(PCM, 1.0, 1.0, 1.0) is False and c.apagado
+ok(c.mandar_tramo(PCM, 1.0, 1.0, 1.0) is False and c.apagado_hasta == 1.0 + oido.ESPERA_APAGADO_S
    and c.mandar_tramo(PCM, 1.0, 1.0, 2.0) is False and len(red.pedidos) == 3,
    "si el oído del servidor está apagado para el local (403), no se insiste")
+ok(c.mandar_tramo(PCM, 1.0, 1.0, 1.0 + oido.ESPERA_APAGADO_S + 1) is True and len(red.pedidos) == 4,
+   "196: pero a los 15 minutos vuelve a probar (antes quedaba mudo hasta que alguien lo reiniciara)")
 red = Falso([(401, {})])
 c = oido.Caja("https://x.test", "l1", "9999", red)
 ok(c.mandar_tramo(PCM, 1.0, 1.0, 100.0) is False
@@ -492,6 +494,100 @@ ok('threading.Thread(target=mensajero.correr' in FUENTE and "realzar(" not in FU
    "la subida y la amplificación van en otro hilo: la grabación nunca espera a la red")
 ok(not re.search(r"(?<!wave\.)open\([^)]*['\"]w", FUENTE) and ".wav\"" not in FUENTE.replace('"tramo.wav"', ""),
    "no se escribe audio en el disco")
+
+print("\n== salir si la cámara no vuelve (2026-12-10) ==")
+ok(not oido.toca_salir(100.0, 100000.0, 0) and not oido.toca_salir(100.0, 279.0, 180) and oido.toca_salir(100.0, 280.0, 180),
+   "con OIDO_SALIR_S vacío no termina nunca (lo de siempre en el equipo del local); con 180, a los tres minutos sin audio")
+ok('"salir_s": float(_ms("OIDO_SALIR_S", 0, 0, 86400))' in FUENTE and "os._exit(3)" in FUENTE.split("def escuchar(")[1]
+   and "ultimo_audio = ahora" in FUENTE.split("def escuchar(")[1],
+   "el tiempo sin audio se cuenta desde el último cuadro que llegó, y al terminar sale con 3")
+
+print("\n== sólo con el local abierto (2026-12-11) ==")
+from datetime import datetime as _dt  # noqa: E402
+_h = lambda hh, mm: _dt(2026, 12, 11, hh, mm, tzinfo=oido.ZONA).timestamp()  # noqa: E731
+ok(not oido.cerrado(_h(8, 0), "08:00", "02:00") and not oido.cerrado(_h(23, 30), "08:00", "02:00")
+   and not oido.cerrado(_h(1, 59), "08:00", "02:00") and oido.cerrado(_h(2, 0), "08:00", "02:00")
+   and oido.cerrado(_h(4, 30), "08:00", "02:00") and oido.cerrado(_h(7, 59), "08:00", "02:00"),
+   "abre 08:00 y cierra 02:00: abierto de las 8 a las 2 de la madrugada, cerrado de 2 a 8, a la hora de Argentina")
+ok(oido.cerrado(_h(23, 0), "09:00", "22:30") and not oido.cerrado(_h(22, 29), "09:00", "22:30")
+   and not oido.cerrado(_h(4, 0), "", "") and not oido.cerrado(_h(4, 0), "08:00", "") and not oido.cerrado(_h(4, 0), "ocho", "02:00"),
+   "el que cierra antes de la medianoche también; sin horario, o con uno que no se entiende, nunca está cerrado")
+import os as _os  # noqa: E402
+_antes = {k: _os.environ.pop(k, None) for k in ("ABRE", "CIERRA", "OIDO_SIEMPRE")}
+_sin = oido.horario()
+_os.environ.update({"ABRE": "08:00", "CIERRA": "02:00"})
+_con = oido.horario()
+_os.environ["OIDO_SIEMPRE"] = "si"
+_siempre = oido.horario()
+_os.environ.pop("OIDO_SIEMPRE")
+_os.environ["CIERRA"] = "tarde"
+_mal = oido.horario()
+for _k, _v in _antes.items():
+    _os.environ.pop(_k, None)
+    if _v is not None:
+        _os.environ[_k] = _v
+ok(_sin == ("", "") and _con == ("08:00", "02:00") and _siempre == ("", "") and _mal == ("", ""),
+   "el horario sale de ABRE y CIERRA; sin ellos, mal escritos o con OIDO_SIEMPRE=si, se manda a toda hora")
+_esc2 = FUENTE.split("def escuchar(")[1]
+ok(_esc2.index("fuera = cerrado(ahora, abre, cierra)") < _esc2.index("tramo = seg.cuadro(") and "if fuera:\n                    continue" in _esc2
+   and _esc2.index("piso.cuadro(nivel)") < _esc2.index("fuera = cerrado(") and "seg.cortar()" in _esc2.split("fuera = cerrado(")[1].split("tramo = seg.cuadro(")[0],
+   "con el local cerrado no se arma ningún tramo y el que estaba abierto se suelta; el ruido de fondo se sigue midiendo")
+
+
+# Corriendo de verdad: `escuchar` con una cámara de mentira y un reloj de mentira, de corrido (sin detector de voz).
+class _Reloj:
+    t = 0.0
+
+    @classmethod
+    def time(cls):
+        return cls.t
+
+    @staticmethod
+    def sleep(_s):
+        return None
+
+
+class _Cola:
+    def __init__(self):
+        self.tramos = []
+
+    def tramo(self, t):
+        self.tramos.append(t)
+
+
+def _corre(desde, segundos, hor):
+    """Lo que `escuchar` deja en la cola con `segundos` de audio a partir de la hora `desde`."""
+    _Reloj.t = desde
+    cuadro = b"\0" * (oido.RATE * oido.FRAME_MS // 1000 * 2)
+
+    def camara(_n):
+        for _ in range(int(segundos * 1000 / oido.FRAME_MS)):
+            _Reloj.t += oido.FRAME_MS / 1000.0
+            yield cuadro
+        raise KeyboardInterrupt        # corta el «para siempre» de escuchar
+
+    cola, canal = _Cola(), oido.Canal(1)
+    _t, _c = oido.time, oido.capturar
+    oido.time, oido.capturar = _Reloj, camara
+    try:
+        oido.escuchar(canal, cola, {"corrido": True, "puerta_db": None, "varios": False, "cadena": "natural",
+                                    "silencio_ms": 700, "pre_ms": 240, "salir_s": 0, "horario": hor})
+    except KeyboardInterrupt:
+        pass
+    finally:
+        oido.time, oido.capturar = _t, _c
+    return cola.tramos, canal
+
+
+_ab, _ = _corre(_h(15, 0), 100, ("08:00", "02:00"))
+_ce, _canal_ce = _corre(_h(4, 0), 100, ("08:00", "02:00"))
+_sh, _ = _corre(_h(4, 0), 100, ("", ""))
+ok(len(_ab) == 2 and len(_sh) == 2 and _ce == [] and _canal_ce.fuera is True and _canal_ce.minuto.cuadros > 3000,
+   "corriendo: con el local abierto (o sin horario) el audio sale; a las 4 de la mañana no sale nada, y los cuadros se siguen contando para el latido")
+_cierra, _ = _corre(_h(1, 59), 100, ("08:00", "02:00"))
+_abre, _ = _corre(_h(7, 59), 150, ("08:00", "02:00"))
+ok(len(_cierra) == 1 and _cierra[0]["dur"] > 40 and len(_abre) == 2 and all(t["desde"] >= _h(8, 0) - 1 for t in _abre),
+   "corriendo: lo que venía antes del cierre sale, el tramo a medias al cerrar se suelta, y al abrir vuelve a mandar desde esa hora")
 
 if fallos:
     print("\nFALLARON %d:" % len(fallos))

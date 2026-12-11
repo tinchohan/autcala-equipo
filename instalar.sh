@@ -486,10 +486,13 @@ if [ "$REMOTO" = si ]; then
   echo
   echo "Ahora va a aparecer una dirección: abrila en un navegador y entrá con"
   echo "tu cuenta de Tailscale. Cuando lo hagas, esto sigue solo."
+  # Sin --accept-routes (196): el equipo de un local no tiene por qué mandar su tráfico por las redes que
+  # anuncien otros equipos de la cuenta. Con eso prendido, una red anunciada con la misma numeración que la
+  # del local (192.168.1.x es la de casi todos) le saca al equipo su propia red: deja de ver la cámara.
   if [ "$r" = "s" ]; then
-    sudo tailscale up --accept-routes --ssh
+    sudo tailscale up --ssh
   else
-    sudo tailscale up --accept-routes
+    sudo tailscale up
   fi
   TS="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
   [ -n "$TS" ] || corta "Tailscale no terminó de entrar. Probá de nuevo: ./instalar.sh --remoto"
